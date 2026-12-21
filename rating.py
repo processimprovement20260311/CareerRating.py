@@ -58,6 +58,25 @@ def build_empty_df() -> pd.DataFrame:
     return df.reset_index()
 
 
+def parse_number(val) -> float:
+    """Parse numeric values including comma-separated strings like '99,999'."""
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        if np.isnan(val) or np.isinf(val):
+            return 0.0
+        return float(val)
+    s = str(val).strip()
+    if s == "" or s.lower() in ("nan", "none", "null"):
+        return 0.0
+    # Strip thousands separators and spaces
+    s = s.replace(",", "").replace(" ", "")
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
 def clean_df(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     if "Team" in df.columns:
@@ -65,7 +84,8 @@ def clean_df(df: pd.DataFrame) -> pd.DataFrame:
     for c in CATEGORIES:
         if c not in df.columns:
             df[c] = 0.0
-        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+        else:
+            df[c] = df[c].map(parse_number).astype(float)
     return df
 
 
@@ -86,10 +106,6 @@ def parse_uploaded_file(uploaded):
     """
     Parse CSV or JSON.
     Returns (canonical_df, file_seasons_or_None, warnings_list).
-    - Matches team names and column headers regardless of order or case.
-    - Ignores extra columns/teams.
-    - Blanks/NaN become 0.
-    - Missing team rows become 0 with a warning.
     """
     raw = uploaded.getvalue()
     warnings = []
@@ -113,9 +129,9 @@ def parse_uploaded_file(uploaded):
             raise ValueError("Unsupported JSON structure.")
     else:
         try:
-            loaded = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
+            loaded = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig", dtype=str)
         except UnicodeDecodeError:
-            loaded = pd.read_csv(io.BytesIO(raw), encoding="latin-1")
+            loaded = pd.read_csv(io.BytesIO(raw), encoding="latin-1", dtype=str)
 
     # Strip whitespace from column names
     loaded.columns = [str(c).strip() for c in loaded.columns]
@@ -155,12 +171,10 @@ def parse_uploaded_file(uploaded):
             seasons_col = c
             break
     if seasons_col is not None:
-        vals = pd.to_numeric(loaded[seasons_col], errors="coerce").dropna()
+        vals = loaded[seasons_col].map(parse_number)
+        vals = vals[vals > 0]
         if len(vals) > 0:
-            try:
-                file_seasons = int(vals.iloc[0])
-            except Exception:
-                file_seasons = None
+            file_seasons = int(vals.iloc[0])
 
     # Clean team names & numeric fields
     loaded = loaded.copy()
@@ -216,7 +230,6 @@ if "flash_msg" not in st.session_state:
 with st.sidebar:
     st.header("Season Settings")
 
-    # Value-backed number input (NOT key-bound to a fixed widget key)
     seasons_val = st.number_input(
         "Number of seasons (X)",
         min_value=1,
@@ -276,20 +289,19 @@ with st.sidebar:
         try:
             loaded_df, file_seasons, warnings = parse_uploaded_file(uploaded)
 
-            # Sidebar seasons stays the master value unless file has one and user box is still 1
             if file_seasons is not None and int(file_seasons) >= 1:
                 if st.session_state.seasons == 1:
                     st.session_state.seasons = int(file_seasons)
-                    note = f"Seasons set to {file_seasons} from file."
+                    note = f"Seasons set to {file_seasons:,} from file."
                 elif int(file_seasons) != st.session_state.seasons:
                     note = (
-                        f"File lists {file_seasons} seasons; keeping sidebar value "
-                        f"({st.session_state.seasons}). Adjust sidebar if needed."
+                        f"File lists {file_seasons:,} seasons; keeping sidebar value "
+                        f"({st.session_state.seasons:,}). Adjust sidebar if needed."
                     )
                 else:
-                    note = f"Seasons ({file_seasons}) matches sidebar."
+                    note = f"Seasons ({file_seasons:,}) matches sidebar."
             else:
-                note = f"Using sidebar seasons value ({st.session_state.seasons})."
+                note = f"Using sidebar seasons value ({st.session_state.seasons:,})."
 
             apply_new_data(loaded_df)
             for w in warnings:
@@ -333,13 +345,13 @@ for c in CAPPED_COLS:
     if remaining > 0:
         under_cols.add(c)
         validation_errors.append(
-            f"{c}: entered {totals[c]:.0f} / capacity {cap:.0f} (still need {remaining:.0f})"
+            f"{c}: entered {totals[c]:,.0f} / capacity {cap:,.0f} (still need {remaining:,.0f})"
         )
     elif remaining < 0:
         over = -remaining
         over_cols.add(c)
         validation_errors.append(
-            f"{c}: entered {totals[c]:.0f} / capacity {cap:.0f} (OVER by {over:.0f})"
+            f"{c}: entered {totals[c]:,.0f} / capacity {cap:,.0f} (OVER by {over:,.0f})"
         )
 
 # ------------------------------------------------------------
@@ -419,7 +431,7 @@ else:
     )
 
 # ------------------------------------------------------------
-# Input table
+# Input table (comma-formatted display)
 # ------------------------------------------------------------
 st.subheader("Inputs")
 
@@ -433,14 +445,13 @@ edited = st.data_editor(
     column_config={
         "Team": st.column_config.TextColumn("Team", disabled=True, pinned=True),
         **{
-            c: st.column_config.NumberColumn(c, min_value=0.0, format="%.0f")
+            c: st.column_config.NumberColumn(c, min_value=0.0, format="%,.0f")
             for c in CATEGORIES
         },
     },
 )
 
 cleaned_edited = clean_df(edited)
-# Only overwrite session data if something actually changed (avoids clobbering loads)
 if not cleaned_edited.equals(st.session_state.data):
     st.session_state.data = cleaned_edited
     st.session_state.confirmed = False
@@ -450,7 +461,7 @@ df = st.session_state.data
 totals = df[CATEGORIES].sum(numeric_only=True)
 
 # ------------------------------------------------------------
-# Countdown / Balance row
+# Countdown / Balance row (comma-formatted)
 # ------------------------------------------------------------
 st.markdown("**Countdown / Balance**")
 
@@ -459,9 +470,9 @@ for c in CAPPED_COLS:
     cap = X * CAP_MULTIPLIERS[c]
     remaining = cap - totals[c]
     if remaining > 0:
-        display_bottom[c] = f"{remaining:.0f}"
+        display_bottom[c] = f"{remaining:,.0f}"
     elif remaining < 0:
-        display_bottom[c] = f"+{-remaining:.0f} over"
+        display_bottom[c] = f"+{-remaining:,.0f} over"
     else:
         display_bottom[c] = "0"
 for c in UNCAPPPED_COLS:
@@ -527,7 +538,7 @@ if st.session_state.confirmed:
                 "Career", min_value=0.0, max_value=100.0, format="%.2f"
             ),
             **{
-                c: st.column_config.NumberColumn(c, format="%.0f")
+                c: st.column_config.NumberColumn(c, format="%,.0f")
                 for c in CATEGORIES
             },
         },
