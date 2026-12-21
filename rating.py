@@ -16,7 +16,7 @@ TEAMS = [
 ]
 
 # ------------------------------------------------------------
-# Columns & weights
+# Columns, weights, capacities
 # ------------------------------------------------------------
 CATEGORIES = [
     "SB", "League", "Cup", "SOE", "Playoffs",
@@ -35,7 +35,6 @@ DEFAULT_WEIGHTS = {
     "Triple": 5.0,
 }
 
-# Capped columns: per-season capacity multiplier
 CAP_MULTIPLIERS = {
     "SB": 1,
     "League": 1,
@@ -57,7 +56,6 @@ def build_empty_df() -> pd.DataFrame:
     return df.reset_index()
 
 def clean_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Coerce category columns to numeric and fill blanks/NaN with 0."""
     df = df.copy()
     for c in CATEGORIES:
         if c not in df.columns:
@@ -66,7 +64,6 @@ def clean_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 def compute_career_rating(df: pd.DataFrame, weights: dict, seasons: int) -> pd.Series:
-    """Per-season weighted score, z-scored to mean 50 / stdev 12, clamp 0-100."""
     s = max(int(seasons), 1)
     rates = df[CATEGORIES].astype(float) / s
     raw = sum(weights[c] * rates[c] for c in CATEGORIES)
@@ -129,9 +126,9 @@ with st.sidebar:
 
     st.divider()
     st.header("Save / Load")
-    csv_bytes = st.session_state.data.copy()
-    csv_bytes.insert(0, "Seasons", int(st.session_state.seasons))
-    csv_payload = csv_bytes.to_csv(index=False).encode("utf-8")
+    save_df = st.session_state.data.copy()
+    save_df.insert(0, "Seasons", int(st.session_state.seasons))
+    csv_payload = save_df.to_csv(index=False).encode("utf-8")
     st.download_button(
         "💾 Download entries (CSV)",
         data=csv_payload,
@@ -145,20 +142,30 @@ with st.sidebar:
         try:
             raw = uploaded.getvalue()
             try:
-                loaded = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
+                loaded_full = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
             except UnicodeDecodeError:
-                loaded = pd.read_csv(io.BytesIO(raw), encoding="latin-1")
+                loaded_full = pd.read_csv(io.BytesIO(raw), encoding="latin-1")
 
             required = ["Team"] + CATEGORIES
-            missing_cols = [c for c in required if c not in loaded.columns]
+            missing_cols = [c for c in required if c not in loaded_full.columns]
             if missing_cols:
                 st.error("Missing required column(s): " + ", ".join(missing_cols))
             else:
-                loaded = loaded[required].copy()
+                # Restore Seasons if present
+                if "Seasons" in loaded_full.columns:
+                    try:
+                        f_seasons = int(
+                            pd.to_numeric(loaded_full["Seasons"].dropna().iloc[0], errors="coerce")
+                        )
+                        if f_seasons >= 1:
+                            st.session_state.seasons = f_seasons
+                    except Exception:
+                        pass
+
+                loaded = loaded_full[required].copy()
                 loaded["Team"] = loaded["Team"].astype(str).str.strip()
                 loaded = clean_df(loaded)
 
-                # Fill missing teams with 0, warn
                 present = set(loaded["Team"])
                 missing_teams = [t for t in TEAMS if t not in present]
                 if missing_teams:
@@ -170,27 +177,11 @@ with st.sidebar:
                     extra.insert(0, "Team", missing_teams)
                     loaded = pd.concat([loaded, extra], ignore_index=True)
 
-                # Keep only known teams, enforce canonical order
                 loaded = loaded[loaded["Team"].isin(TEAMS)]
                 loaded = loaded.set_index("Team").reindex(TEAMS).reset_index()
                 loaded = clean_df(loaded)
 
                 st.session_state.data = loaded
-                if "Seasons" in pd.read_csv(io.BytesIO(raw), nrows=1, encoding="utf-8-sig").columns:
-                    try:
-                        f_seasons = int(
-                            pd.to_numeric(
-                                pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")["Seasons"]
-                                .dropna()
-                                .iloc[0],
-                                errors="coerce",
-                            )
-                        )
-                        if f_seasons >= 1:
-                            st.session_state.seasons = f_seasons
-                    except Exception:
-                        pass
-
                 bump_editor()
                 st.success("Entries loaded successfully.")
                 st.rerun()
@@ -208,12 +199,114 @@ with st.sidebar:
 # ------------------------------------------------------------
 st.markdown("# 📋 Career Summary")
 st.caption(
-    "Enter raw career totals per team. The bottom row counts down what still needs "
-    "to be entered per column. All capped columns must read exactly 0 before Confirm."
+    "Enter career totals per team. Use the toolbar above the table to bulk-fill or clear "
+    "individual columns. All capped columns must read 0 in the countdown row to confirm."
 )
 
 # ------------------------------------------------------------
-# Input table (versioned key so resets/loads refresh the widget)
+# Calculate live totals & validation before rendering toolbar
+# ------------------------------------------------------------
+X = int(st.session_state.seasons)
+df = st.session_state.data
+totals = df[CATEGORIES].sum(numeric_only=True)
+
+validation_errors = []
+over_cols = set()
+under_cols = set()
+
+for c in CAPPED_COLS:
+    cap = X * CAP_MULTIPLIERS[c]
+    remaining = cap - totals[c]
+    if remaining > 0:
+        under_cols.add(c)
+        validation_errors.append(
+            f"{c}: entered {totals[c]:.0f} / capacity {cap:.0f} (still need {remaining:.0f})"
+        )
+    elif remaining < 0:
+        over = -remaining
+        over_cols.add(c)
+        validation_errors.append(
+            f"{c}: entered {totals[c]:.0f} / capacity {cap:.0f} (OVER by {over:.0f})"
+        )
+
+# ------------------------------------------------------------
+# Column Toolbar (above the table): Bulk Fill + Clear Column
+# ------------------------------------------------------------
+st.subheader("Column Tools")
+
+tab_labels = CAPPED_COLS + UNCAPPPED_COLS
+tool_tabs = st.tabs(tab_labels)
+
+for idx, col in enumerate(tab_labels):
+    with tool_tabs[idx]:
+        is_capped = col in CAPPED_COLS
+        if is_capped:
+            cap = X * CAP_MULTIPLIERS[col]
+            entered = totals[col]
+            rem = cap - entered
+            c1, c2, c3 = st.columns([1, 1, 1])
+            with c1:
+                st.metric(
+                    f"{col} Capacity",
+                    f"{cap:,.0f}",
+                    delta=f"Remaining: {rem:,.0f}",
+                    delta_color="normal" if rem == 0 else ("inverse" if rem < 0 else "off"),
+                )
+            with c2:
+                if st.button(
+                    f"✨ Bulk Fill {col}",
+                    key=f"bulk_{col}",
+                    use_container_width=True,
+                    disabled=(rem <= 0),
+                ):
+                    # Distribute remaining evenly across teams with 0 in this column,
+                    # or across all teams if all have values.
+                    zero_teams = df.index[df[col] == 0].tolist()
+                    target_idx = zero_teams if len(zero_teams) > 0 else df.index.tolist()
+                    if len(target_idx) > 0 and rem > 0:
+                        base = rem // len(target_idx)
+                        extra = rem % len(target_idx)
+                        for i, row_i in enumerate(target_idx):
+                            df.at[row_i, col] += base + (1 if i < extra else 0)
+                        st.session_state.data = clean_df(df)
+                        bump_editor()
+                        st.rerun()
+            with c3:
+                if st.button(
+                    f"🧹 Clear {col}",
+                    key=f"clear_{col}",
+                    use_container_width=True,
+                ):
+                    st.session_state.data[col] = 0.0
+                    bump_editor()
+                    st.rerun()
+        else:
+            c1, c2 = st.columns([1, 1])
+            with c1:
+                st.metric(f"{col} Total", f"{totals[col]:,.0f}")
+            with c2:
+                if st.button(
+                    f"🧹 Clear {col}",
+                    key=f"clear_{col}",
+                    use_container_width=True,
+                ):
+                    st.session_state.data[col] = 0.0
+                    bump_editor()
+                    st.rerun()
+
+# ------------------------------------------------------------
+# Live status banner
+# ------------------------------------------------------------
+if not validation_errors:
+    st.success("✅ All capped columns are balanced (remaining = 0). Ready to confirm.")
+else:
+    st.warning(
+        f"⚠️ {len(validation_errors)} capped column(s) not balanced. "
+        "Adjust values or use Bulk Fill / Clear tools above."
+    )
+
+# ------------------------------------------------------------
+# Input table
 # ------------------------------------------------------------
 st.subheader("Inputs")
 
@@ -224,7 +317,7 @@ edited = st.data_editor(
     hide_index=True,
     num_rows="fixed",
     column_config={
-        "Team": st.column_config.TextColumn("Team", disabled=True),
+        "Team": st.column_config.TextColumn("Team", disabled=True, pinned=True),
         **{
             c: st.column_config.NumberColumn(c, min_value=0.0, format="%.0f")
             for c in CATEGORIES
@@ -235,46 +328,28 @@ st.session_state.data = clean_df(edited)
 st.session_state.confirmed = False
 
 # ------------------------------------------------------------
-# Live countdown row
+# Countdown / Balance row (fixed style index includes Team)
 # ------------------------------------------------------------
-X = int(st.session_state.seasons)
-df = st.session_state.data
-totals = df[CATEGORIES].sum(numeric_only=True)
+st.markdown("**Countdown / Balance**")
 
-bottom_row = {"Team": "Remaining / Total"}
 display_bottom = {"Team": "Remaining / Total"}
-validation_errors = []
-over_cols = set()
-under_cols = set()
-
 for c in CAPPED_COLS:
     cap = X * CAP_MULTIPLIERS[c]
     remaining = cap - totals[c]
-    bottom_row[c] = remaining
     if remaining > 0:
         display_bottom[c] = f"{remaining:.0f}"
-        under_cols.add(c)
-        validation_errors.append(
-            f"{c}: entered {totals[c]:.0f} / capacity {cap:.0f} (still need {remaining:.0f})"
-        )
     elif remaining < 0:
-        over = -remaining
-        display_bottom[c] = f"+{over:.0f} over"
-        over_cols.add(c)
-        validation_errors.append(
-            f"{c}: entered {totals[c]:.0f} / capacity {cap:.0f} (OVER by {over:.0f})"
-        )
+        display_bottom[c] = f"+{-remaining:.0f} over"
     else:
         display_bottom[c] = "0"
-
 for c in UNCAPPPED_COLS:
-    bottom_row[c] = totals[c]
-    display_bottom[c] = f"{totals[c]:.0f}"
+    display_bottom[c] = f"{totals[c]:,.0f}"
 
-st.markdown("**Countdown / Balance**")
+bottom_df = pd.DataFrame([display_bottom])
 
 def style_bottom(row):
     styles = {}
+    styles["Team"] = "font-weight:bold;color:#e5e7eb;"
     for c in CATEGORIES:
         if c in over_cols:
             styles[c] = "background-color:#7f1d1d;color:#fecaca;font-weight:bold;"
@@ -284,9 +359,8 @@ def style_bottom(row):
             styles[c] = "color:#86efac;font-weight:bold;"
         else:
             styles[c] = "color:#93c5fd;"
-    return styles
+    return pd.Series(styles)
 
-bottom_df = pd.DataFrame([display_bottom])
 st.dataframe(
     bottom_df.style.apply(style_bottom, axis=1),
     use_container_width=True,
@@ -328,7 +402,7 @@ if st.session_state.confirmed:
         hide_index=True,
         height=32 * 38 + 40,
         column_config={
-            "Team": st.column_config.TextColumn("Team", width="small"),
+            "Team": st.column_config.TextColumn("Team", width="small", pinned=True),
             "Career": st.column_config.ProgressColumn(
                 "Career", min_value=0.0, max_value=100.0, format="%.2f"
             ),
