@@ -1,13 +1,11 @@
 import io
+import json
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="Career Summary", layout="wide", page_icon="📋")
 
-# ------------------------------------------------------------
-# Teams
-# ------------------------------------------------------------
 TEAMS = [
     "GRG", "TAY", "SRA", "CRT", "KRS", "ADR", "GNN", "ASH",
     "HIL", "AMB", "BRK", "SZE", "TOR", "KEL", "RLY", "JRD",
@@ -15,9 +13,6 @@ TEAMS = [
     "RSN", "RCH", "STF", "NTL", "BRN", "KAT", "LXI", "JLN",
 ]
 
-# ------------------------------------------------------------
-# Columns, weights, capacities
-# ------------------------------------------------------------
 CATEGORIES = [
     "SB", "League", "Cup", "SOE", "Playoffs",
     "Cup KO", "SOE SF", "Double", "Triple",
@@ -47,21 +42,23 @@ CAP_MULTIPLIERS = {
 CAPPED_COLS = list(CAP_MULTIPLIERS.keys())
 UNCAPPPED_COLS = ["Double", "Triple"]
 
-# ------------------------------------------------------------
-# Helpers
-# ------------------------------------------------------------
+
 def build_empty_df() -> pd.DataFrame:
     df = pd.DataFrame(0.0, index=TEAMS, columns=CATEGORIES)
     df.index.name = "Team"
     return df.reset_index()
 
+
 def clean_df(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
+    if "Team" in df.columns:
+        df["Team"] = df["Team"].astype(str).str.strip()
     for c in CATEGORIES:
         if c not in df.columns:
             df[c] = 0.0
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
     return df
+
 
 def compute_career_rating(df: pd.DataFrame, weights: dict, seasons: int) -> pd.Series:
     s = max(int(seasons), 1)
@@ -75,9 +72,44 @@ def compute_career_rating(df: pd.DataFrame, weights: dict, seasons: int) -> pd.S
         rating = 50.0 + 12.0 * (raw - mean) / std
     return rating.clip(lower=0.0, upper=100.0)
 
-# ------------------------------------------------------------
-# Session state
-# ------------------------------------------------------------
+
+def apply_loaded_df(new_df: pd.DataFrame, new_seasons: int = None):
+    """Populate table data and force a fresh editor widget with the loaded state."""
+    cleaned = clean_df(new_df)
+
+    # Handle missing/extra teams
+    present = set(cleaned["Team"])
+    missing_teams = [t for t in TEAMS if t not in present]
+    if missing_teams:
+        st.warning(
+            "Teams not found in file (filled with 0): " + ", ".join(missing_teams)
+        )
+        extra = pd.DataFrame(0.0, index=missing_teams, columns=CATEGORIES)
+        extra.insert(0, "Team", missing_teams)
+        cleaned = pd.concat([cleaned, extra], ignore_index=True)
+
+    # Keep only valid teams, canonical order
+    cleaned = cleaned[cleaned["Team"].isin(TEAMS)]
+    cleaned = cleaned.set_index("Team").reindex(TEAMS).reset_index()
+    cleaned = clean_df(cleaned)
+
+    # Remove old editor widget states so Streamlit cannot overwrite loaded values
+    for k in list(st.session_state.keys()):
+        if str(k).startswith("editor_"):
+            del st.session_state[k]
+
+    st.session_state.editor_version += 1
+    new_key = f"editor_{st.session_state.editor_version}"
+
+    st.session_state.data = cleaned.copy()
+    st.session_state[new_key] = cleaned.copy()
+    st.session_state.confirmed = False
+
+    if new_seasons is not None and int(new_seasons) >= 1:
+        st.session_state.seasons = int(new_seasons)
+        st.session_state["seasons_input"] = int(new_seasons)
+
+
 if "data" not in st.session_state:
     st.session_state.data = build_empty_df()
 if "weights" not in st.session_state:
@@ -89,9 +121,11 @@ if "seasons" not in st.session_state:
 if "editor_version" not in st.session_state:
     st.session_state.editor_version = 0
 
-def bump_editor():
-    st.session_state.editor_version += 1
-    st.session_state.confirmed = False
+# Initialize the active editor key if not present
+_active_key = f"editor_{st.session_state.editor_version}"
+if _active_key not in st.session_state:
+    st.session_state[_active_key] = st.session_state.data.copy()
+
 
 # ------------------------------------------------------------
 # Sidebar
@@ -126,86 +160,87 @@ with st.sidebar:
 
     st.divider()
     st.header("Save / Load")
+
     save_df = st.session_state.data.copy()
     save_df.insert(0, "Seasons", int(st.session_state.seasons))
     csv_payload = save_df.to_csv(index=False).encode("utf-8")
     st.download_button(
-        "💾 Download entries (CSV)",
+        "💾 Download Save",
         data=csv_payload,
-        file_name="career_entries.csv",
+        file_name=f"lct_save_S{int(st.session_state.seasons)}.csv",
         mime="text/csv",
         use_container_width=True,
     )
 
-    uploaded = st.file_uploader("📂 Load entries (CSV)", type=["csv"])
-    if uploaded is not None:
+    uploaded = st.file_uploader(
+        "📂 Upload Save (CSV or JSON)",
+        type=["csv", "json"],
+        key="uploader_file",
+    )
+
+    load_clicked = st.button(
+        "📥 Load Save",
+        type="primary",
+        use_container_width=True,
+        disabled=(uploaded is None),
+    )
+
+    if load_clicked and uploaded is not None:
         try:
             raw = uploaded.getvalue()
-            try:
-                loaded_full = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
-            except UnicodeDecodeError:
-                loaded_full = pd.read_csv(io.BytesIO(raw), encoding="latin-1")
+            is_json = uploaded.name.lower().endswith(".json")
+
+            if is_json:
+                payload = json.loads(raw.decode("utf-8-sig"))
+                file_seasons = payload.get("seasons")
+                rows_data = payload.get("teams") or payload.get("data")
+                if isinstance(rows_data, dict):
+                    loaded_full = pd.DataFrame.from_dict(rows_data, orient="index").reset_index()
+                    loaded_full.rename(columns={"index": "Team"}, inplace=True)
+                elif isinstance(rows_data, list):
+                    loaded_full = pd.DataFrame(rows_data)
+                else:
+                    raise ValueError("JSON does not contain a 'teams' or 'data' list/object.")
+            else:
+                try:
+                    loaded_full = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
+                except UnicodeDecodeError:
+                    loaded_full = pd.read_csv(io.BytesIO(raw), encoding="latin-1")
+                file_seasons = None
+                if "Seasons" in loaded_full.columns:
+                    try:
+                        file_seasons = int(
+                            pd.to_numeric(loaded_full["Seasons"].dropna().iloc[0], errors="coerce")
+                        )
+                    except Exception:
+                        file_seasons = None
 
             required = ["Team"] + CATEGORIES
             missing_cols = [c for c in required if c not in loaded_full.columns]
             if missing_cols:
                 st.error("Missing required column(s): " + ", ".join(missing_cols))
             else:
-                # Restore Seasons if present
-                if "Seasons" in loaded_full.columns:
-                    try:
-                        f_seasons = int(
-                            pd.to_numeric(loaded_full["Seasons"].dropna().iloc[0], errors="coerce")
-                        )
-                        if f_seasons >= 1:
-                            st.session_state.seasons = f_seasons
-                    except Exception:
-                        pass
-
-                loaded = loaded_full[required].copy()
-                loaded["Team"] = loaded["Team"].astype(str).str.strip()
-                loaded = clean_df(loaded)
-
-                present = set(loaded["Team"])
-                missing_teams = [t for t in TEAMS if t not in present]
-                if missing_teams:
-                    st.warning(
-                        "Teams not found in file (filled with 0): "
-                        + ", ".join(missing_teams)
-                    )
-                    extra = pd.DataFrame(0.0, index=missing_teams, columns=CATEGORIES)
-                    extra.insert(0, "Team", missing_teams)
-                    loaded = pd.concat([loaded, extra], ignore_index=True)
-
-                loaded = loaded[loaded["Team"].isin(TEAMS)]
-                loaded = loaded.set_index("Team").reindex(TEAMS).reset_index()
-                loaded = clean_df(loaded)
-
-                st.session_state.data = loaded
-                bump_editor()
-                st.success("Entries loaded successfully.")
+                apply_loaded_df(loaded_full[required].copy(), file_seasons)
+                st.success("Save loaded successfully.")
                 st.rerun()
         except Exception as e:
             st.error(f"Could not read file: {e}")
 
     st.divider()
     if st.button("🧹 Reset all inputs to 0", use_container_width=True):
-        st.session_state.data = build_empty_df()
-        bump_editor()
+        apply_loaded_df(build_empty_df())
         st.rerun()
 
+
 # ------------------------------------------------------------
-# Header
+# Main header
 # ------------------------------------------------------------
 st.markdown("# 📋 Career Summary")
 st.caption(
-    "Enter career totals per team. Use the toolbar above the table to bulk-fill or clear "
-    "individual columns. All capped columns must read 0 in the countdown row to confirm."
+    "Enter career totals per team. Use the column tools above the table to bulk-fill "
+    "or clear columns. All capped columns must read 0 in the countdown row to confirm."
 )
 
-# ------------------------------------------------------------
-# Calculate live totals & validation before rendering toolbar
-# ------------------------------------------------------------
 X = int(st.session_state.seasons)
 df = st.session_state.data
 totals = df[CATEGORIES].sum(numeric_only=True)
@@ -230,7 +265,7 @@ for c in CAPPED_COLS:
         )
 
 # ------------------------------------------------------------
-# Column Toolbar (above the table): Bulk Fill + Clear Column
+# Column Tools
 # ------------------------------------------------------------
 st.subheader("Column Tools")
 
@@ -259,8 +294,6 @@ for idx, col in enumerate(tab_labels):
                     use_container_width=True,
                     disabled=(rem <= 0),
                 ):
-                    # Distribute remaining evenly across teams with 0 in this column,
-                    # or across all teams if all have values.
                     zero_teams = df.index[df[col] == 0].tolist()
                     target_idx = zero_teams if len(zero_teams) > 0 else df.index.tolist()
                     if len(target_idx) > 0 and rem > 0:
@@ -268,8 +301,7 @@ for idx, col in enumerate(tab_labels):
                         extra = rem % len(target_idx)
                         for i, row_i in enumerate(target_idx):
                             df.at[row_i, col] += base + (1 if i < extra else 0)
-                        st.session_state.data = clean_df(df)
-                        bump_editor()
+                        apply_loaded_df(df, None)
                         st.rerun()
             with c3:
                 if st.button(
@@ -277,8 +309,8 @@ for idx, col in enumerate(tab_labels):
                     key=f"clear_{col}",
                     use_container_width=True,
                 ):
-                    st.session_state.data[col] = 0.0
-                    bump_editor()
+                    df[col] = 0.0
+                    apply_loaded_df(df, None)
                     st.rerun()
         else:
             c1, c2 = st.columns([1, 1])
@@ -290,12 +322,12 @@ for idx, col in enumerate(tab_labels):
                     key=f"clear_{col}",
                     use_container_width=True,
                 ):
-                    st.session_state.data[col] = 0.0
-                    bump_editor()
+                    df[col] = 0.0
+                    apply_loaded_df(df, None)
                     st.rerun()
 
 # ------------------------------------------------------------
-# Live status banner
+# Status banner
 # ------------------------------------------------------------
 if not validation_errors:
     st.success("✅ All capped columns are balanced (remaining = 0). Ready to confirm.")
@@ -310,9 +342,10 @@ else:
 # ------------------------------------------------------------
 st.subheader("Inputs")
 
+active_editor_key = f"editor_{st.session_state.editor_version}"
 edited = st.data_editor(
     st.session_state.data,
-    key=f"editor_{st.session_state.editor_version}",
+    key=active_editor_key,
     use_container_width=True,
     hide_index=True,
     num_rows="fixed",
@@ -328,7 +361,7 @@ st.session_state.data = clean_df(edited)
 st.session_state.confirmed = False
 
 # ------------------------------------------------------------
-# Countdown / Balance row (fixed style index includes Team)
+# Countdown / Balance row
 # ------------------------------------------------------------
 st.markdown("**Countdown / Balance**")
 
@@ -347,9 +380,9 @@ for c in UNCAPPPED_COLS:
 
 bottom_df = pd.DataFrame([display_bottom])
 
+
 def style_bottom(row):
-    styles = {}
-    styles["Team"] = "font-weight:bold;color:#e5e7eb;"
+    styles = {"Team": "font-weight:bold;color:#e5e7eb;"}
     for c in CATEGORIES:
         if c in over_cols:
             styles[c] = "background-color:#7f1d1d;color:#fecaca;font-weight:bold;"
@@ -361,6 +394,7 @@ def style_bottom(row):
             styles[c] = "color:#93c5fd;"
     return pd.Series(styles)
 
+
 st.dataframe(
     bottom_df.style.apply(style_bottom, axis=1),
     use_container_width=True,
@@ -368,7 +402,7 @@ st.dataframe(
 )
 
 # ------------------------------------------------------------
-# Confirm button
+# Confirm Entries
 # ------------------------------------------------------------
 st.divider()
 confirm_clicked = st.button("✅ Confirm Entries", type="primary")
@@ -384,9 +418,6 @@ if confirm_clicked:
         st.session_state.confirmed = True
         st.success("Entries confirmed. Career Ratings calculated below.")
 
-# ------------------------------------------------------------
-# Results (only after confirmation)
-# ------------------------------------------------------------
 if st.session_state.confirmed:
     result = st.session_state.data.copy()
     result["Career"] = compute_career_rating(
