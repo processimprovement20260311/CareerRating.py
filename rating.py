@@ -6,6 +6,9 @@ import streamlit as st
 
 st.set_page_config(page_title="Career Summary", layout="wide", page_icon="📋")
 
+# ------------------------------------------------------------
+# Teams & Categories
+# ------------------------------------------------------------
 TEAMS = [
     "GRG", "TAY", "SRA", "CRT", "KRS", "ADR", "GNN", "ASH",
     "HIL", "AMB", "BRK", "SZE", "TOR", "KEL", "RLY", "JRD",
@@ -42,7 +45,13 @@ CAP_MULTIPLIERS = {
 CAPPED_COLS = list(CAP_MULTIPLIERS.keys())
 UNCAPPPED_COLS = ["Double", "Triple"]
 
+# Case-insensitive lookup for column names in uploaded CSVs
+COL_ALIASES = {c.lower(): c for c in CATEGORIES}
 
+
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
 def build_empty_df() -> pd.DataFrame:
     df = pd.DataFrame(0.0, index=TEAMS, columns=CATEGORIES)
     df.index.name = "Team"
@@ -73,43 +82,120 @@ def compute_career_rating(df: pd.DataFrame, weights: dict, seasons: int) -> pd.S
     return rating.clip(lower=0.0, upper=100.0)
 
 
-def apply_loaded_df(new_df: pd.DataFrame, new_seasons: int = None):
-    """Populate table data and force a fresh editor widget with the loaded state."""
-    cleaned = clean_df(new_df)
+def parse_uploaded_file(uploaded):
+    """
+    Parse CSV or JSON.
+    Returns (canonical_df, file_seasons_or_None, warnings_list).
+    - Matches team names and column headers regardless of order or case.
+    - Ignores extra columns/teams.
+    - Blanks/NaN become 0.
+    - Missing team rows become 0 with a warning.
+    """
+    raw = uploaded.getvalue()
+    warnings = []
+    file_seasons = None
 
-    # Handle missing/extra teams
-    present = set(cleaned["Team"])
+    if uploaded.name.lower().endswith(".json"):
+        payload = json.loads(raw.decode("utf-8-sig"))
+        if isinstance(payload, dict):
+            file_seasons = payload.get("seasons")
+            rows_data = payload.get("teams") or payload.get("data")
+            if isinstance(rows_data, dict):
+                loaded = pd.DataFrame.from_dict(rows_data, orient="index").reset_index()
+                loaded.rename(columns={"index": "Team"}, inplace=True)
+            elif isinstance(rows_data, list):
+                loaded = pd.DataFrame(rows_data)
+            else:
+                raise ValueError("JSON must contain a 'teams' or 'data' list/object.")
+        elif isinstance(payload, list):
+            loaded = pd.DataFrame(payload)
+        else:
+            raise ValueError("Unsupported JSON structure.")
+    else:
+        try:
+            loaded = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            loaded = pd.read_csv(io.BytesIO(raw), encoding="latin-1")
+
+    # Strip whitespace from column names
+    loaded.columns = [str(c).strip() for c in loaded.columns]
+
+    # Find Team column (case-insensitive)
+    team_col = None
+    for c in loaded.columns:
+        if c.lower() == "team":
+            team_col = c
+            break
+    if team_col is None:
+        raise ValueError("Missing required 'Team' column.")
+    if team_col != "Team":
+        loaded.rename(columns={team_col: "Team"}, inplace=True)
+
+    # Map category columns case-insensitively
+    rename_map = {}
+    for c in loaded.columns:
+        if c == "Team":
+            continue
+        key = c.lower()
+        if key in COL_ALIASES:
+            rename_map[c] = COL_ALIASES[key]
+    loaded.rename(columns=rename_map, inplace=True)
+
+    # Check required category columns exist in header
+    missing_cols = [c for c in CATEGORIES if c not in loaded.columns]
+    if missing_cols:
+        raise ValueError(
+            "Missing required column(s): " + ", ".join(missing_cols)
+        )
+
+    # Optional Seasons column
+    seasons_col = None
+    for c in loaded.columns:
+        if c.lower() == "seasons":
+            seasons_col = c
+            break
+    if seasons_col is not None:
+        vals = pd.to_numeric(loaded[seasons_col], errors="coerce").dropna()
+        if len(vals) > 0:
+            try:
+                file_seasons = int(vals.iloc[0])
+            except Exception:
+                file_seasons = None
+
+    # Clean team names & numeric fields
+    loaded = loaded.copy()
+    loaded["Team"] = loaded["Team"].astype(str).str.strip()
+    loaded = clean_df(loaded[["Team"] + CATEGORIES])
+
+    # Check missing team rows
+    present = set(loaded["Team"])
     missing_teams = [t for t in TEAMS if t not in present]
     if missing_teams:
-        st.warning(
-            "Teams not found in file (filled with 0): " + ", ".join(missing_teams)
+        warnings.append(
+            "Team(s) not in file (filled with 0): " + ", ".join(missing_teams)
         )
         extra = pd.DataFrame(0.0, index=missing_teams, columns=CATEGORIES)
         extra.insert(0, "Team", missing_teams)
-        cleaned = pd.concat([cleaned, extra], ignore_index=True)
+        loaded = pd.concat([loaded, extra], ignore_index=True)
 
-    # Keep only valid teams, canonical order
-    cleaned = cleaned[cleaned["Team"].isin(TEAMS)]
-    cleaned = cleaned.set_index("Team").reindex(TEAMS).reset_index()
-    cleaned = clean_df(cleaned)
+    # Drop unknown teams and enforce canonical 32-team order
+    loaded = loaded[loaded["Team"].isin(TEAMS)]
+    loaded = loaded.set_index("Team").reindex(TEAMS).reset_index()
+    loaded = clean_df(loaded)
 
-    # Remove old editor widget states so Streamlit cannot overwrite loaded values
-    for k in list(st.session_state.keys()):
-        if str(k).startswith("editor_"):
-            del st.session_state[k]
+    return loaded, file_seasons, warnings
 
+
+def apply_new_data(new_df: pd.DataFrame):
+    """Update non-widget state and bump editor version to force a clean render."""
+    st.session_state.data = clean_df(new_df).copy()
     st.session_state.editor_version += 1
-    new_key = f"editor_{st.session_state.editor_version}"
-
-    st.session_state.data = cleaned.copy()
-    st.session_state[new_key] = cleaned.copy()
     st.session_state.confirmed = False
 
-    if new_seasons is not None and int(new_seasons) >= 1:
-        st.session_state.seasons = int(new_seasons)
-        st.session_state["seasons_input"] = int(new_seasons)
 
-
+# ------------------------------------------------------------
+# Session state (no widget keys touched directly)
+# ------------------------------------------------------------
 if "data" not in st.session_state:
     st.session_state.data = build_empty_df()
 if "weights" not in st.session_state:
@@ -120,11 +206,8 @@ if "seasons" not in st.session_state:
     st.session_state.seasons = 1
 if "editor_version" not in st.session_state:
     st.session_state.editor_version = 0
-
-# Initialize the active editor key if not present
-_active_key = f"editor_{st.session_state.editor_version}"
-if _active_key not in st.session_state:
-    st.session_state[_active_key] = st.session_state.data.copy()
+if "flash_msg" not in st.session_state:
+    st.session_state.flash_msg = None
 
 
 # ------------------------------------------------------------
@@ -132,31 +215,35 @@ if _active_key not in st.session_state:
 # ------------------------------------------------------------
 with st.sidebar:
     st.header("Season Settings")
-    seasons = st.number_input(
+
+    # Value-backed number input (NOT key-bound to a fixed widget key)
+    seasons_val = st.number_input(
         "Number of seasons (X)",
         min_value=1,
         max_value=1_000_000,
         value=int(st.session_state.seasons),
         step=1,
-        key="seasons_input",
+        key=f"seasons_w_{st.session_state.editor_version}",
     )
-    if seasons != st.session_state.seasons:
-        st.session_state.seasons = seasons
+    if seasons_val != st.session_state.seasons:
+        st.session_state.seasons = int(seasons_val)
         st.session_state.confirmed = False
-        st.rerun()
 
     st.divider()
     st.header("Category Weights")
     st.caption("Per-season value for each category.")
     for cat in CATEGORIES:
-        st.session_state.weights[cat] = st.number_input(
+        w_val = st.number_input(
             cat,
             min_value=0.0,
             max_value=20.0,
             value=float(st.session_state.weights[cat]),
             step=0.1,
-            key=f"w_{cat}",
+            key=f"w_{cat}_{st.session_state.editor_version}",
         )
+        if w_val != st.session_state.weights[cat]:
+            st.session_state.weights[cat] = float(w_val)
+            st.session_state.confirmed = False
 
     st.divider()
     st.header("Save / Load")
@@ -187,49 +274,40 @@ with st.sidebar:
 
     if load_clicked and uploaded is not None:
         try:
-            raw = uploaded.getvalue()
-            is_json = uploaded.name.lower().endswith(".json")
+            loaded_df, file_seasons, warnings = parse_uploaded_file(uploaded)
 
-            if is_json:
-                payload = json.loads(raw.decode("utf-8-sig"))
-                file_seasons = payload.get("seasons")
-                rows_data = payload.get("teams") or payload.get("data")
-                if isinstance(rows_data, dict):
-                    loaded_full = pd.DataFrame.from_dict(rows_data, orient="index").reset_index()
-                    loaded_full.rename(columns={"index": "Team"}, inplace=True)
-                elif isinstance(rows_data, list):
-                    loaded_full = pd.DataFrame(rows_data)
+            # Sidebar seasons stays the master value unless file has one and user box is still 1
+            if file_seasons is not None and int(file_seasons) >= 1:
+                if st.session_state.seasons == 1:
+                    st.session_state.seasons = int(file_seasons)
+                    note = f"Seasons set to {file_seasons} from file."
+                elif int(file_seasons) != st.session_state.seasons:
+                    note = (
+                        f"File lists {file_seasons} seasons; keeping sidebar value "
+                        f"({st.session_state.seasons}). Adjust sidebar if needed."
+                    )
                 else:
-                    raise ValueError("JSON does not contain a 'teams' or 'data' list/object.")
+                    note = f"Seasons ({file_seasons}) matches sidebar."
             else:
-                try:
-                    loaded_full = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
-                except UnicodeDecodeError:
-                    loaded_full = pd.read_csv(io.BytesIO(raw), encoding="latin-1")
-                file_seasons = None
-                if "Seasons" in loaded_full.columns:
-                    try:
-                        file_seasons = int(
-                            pd.to_numeric(loaded_full["Seasons"].dropna().iloc[0], errors="coerce")
-                        )
-                    except Exception:
-                        file_seasons = None
+                note = f"Using sidebar seasons value ({st.session_state.seasons})."
 
-            required = ["Team"] + CATEGORIES
-            missing_cols = [c for c in required if c not in loaded_full.columns]
-            if missing_cols:
-                st.error("Missing required column(s): " + ", ".join(missing_cols))
-            else:
-                apply_loaded_df(loaded_full[required].copy(), file_seasons)
-                st.success("Save loaded successfully.")
-                st.rerun()
+            apply_new_data(loaded_df)
+            for w in warnings:
+                st.warning(w)
+            st.session_state.flash_msg = f"✅ Save loaded successfully. {note}"
+            st.rerun()
         except Exception as e:
-            st.error(f"Could not read file: {e}")
+            st.error(f"Could not load file: {e}")
 
     st.divider()
     if st.button("🧹 Reset all inputs to 0", use_container_width=True):
-        apply_loaded_df(build_empty_df())
+        apply_new_data(build_empty_df())
+        st.session_state.flash_msg = "🧹 All inputs reset to 0."
         st.rerun()
+
+    if st.session_state.flash_msg:
+        st.success(st.session_state.flash_msg)
+        st.session_state.flash_msg = None
 
 
 # ------------------------------------------------------------
@@ -265,7 +343,7 @@ for c in CAPPED_COLS:
         )
 
 # ------------------------------------------------------------
-# Column Tools
+# Column Tools (above table)
 # ------------------------------------------------------------
 st.subheader("Column Tools")
 
@@ -294,14 +372,15 @@ for idx, col in enumerate(tab_labels):
                     use_container_width=True,
                     disabled=(rem <= 0),
                 ):
-                    zero_teams = df.index[df[col] == 0].tolist()
-                    target_idx = zero_teams if len(zero_teams) > 0 else df.index.tolist()
+                    updated = st.session_state.data.copy()
+                    zero_teams = updated.index[updated[col] == 0].tolist()
+                    target_idx = zero_teams if len(zero_teams) > 0 else updated.index.tolist()
                     if len(target_idx) > 0 and rem > 0:
                         base = rem // len(target_idx)
                         extra = rem % len(target_idx)
                         for i, row_i in enumerate(target_idx):
-                            df.at[row_i, col] += base + (1 if i < extra else 0)
-                        apply_loaded_df(df, None)
+                            updated.at[row_i, col] += base + (1 if i < extra else 0)
+                        apply_new_data(updated)
                         st.rerun()
             with c3:
                 if st.button(
@@ -309,8 +388,9 @@ for idx, col in enumerate(tab_labels):
                     key=f"clear_{col}",
                     use_container_width=True,
                 ):
-                    df[col] = 0.0
-                    apply_loaded_df(df, None)
+                    updated = st.session_state.data.copy()
+                    updated[col] = 0.0
+                    apply_new_data(updated)
                     st.rerun()
         else:
             c1, c2 = st.columns([1, 1])
@@ -322,8 +402,9 @@ for idx, col in enumerate(tab_labels):
                     key=f"clear_{col}",
                     use_container_width=True,
                 ):
-                    df[col] = 0.0
-                    apply_loaded_df(df, None)
+                    updated = st.session_state.data.copy()
+                    updated[col] = 0.0
+                    apply_new_data(updated)
                     st.rerun()
 
 # ------------------------------------------------------------
@@ -357,8 +438,16 @@ edited = st.data_editor(
         },
     },
 )
-st.session_state.data = clean_df(edited)
-st.session_state.confirmed = False
+
+cleaned_edited = clean_df(edited)
+# Only overwrite session data if something actually changed (avoids clobbering loads)
+if not cleaned_edited.equals(st.session_state.data):
+    st.session_state.data = cleaned_edited
+    st.session_state.confirmed = False
+
+# Re-read after edit
+df = st.session_state.data
+totals = df[CATEGORIES].sum(numeric_only=True)
 
 # ------------------------------------------------------------
 # Countdown / Balance row
